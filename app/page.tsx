@@ -70,7 +70,7 @@ export default function Page() {
         <nav className="nav-list" aria-label="Settings operations">
           {navigation.map(({ label, icon: Icon, operation: item }) => <button key={item} className={`nav-item ${operation === item ? 'active' : ''}`} onClick={() => selectOperation(item)}><Icon size={17} strokeWidth={1.8} /><span>{label}</span>{operation === item && <span className="active-dot" />}</button>)}
         </nav>
-        <div className="sidebar-bottom"><span className="online-dot" /> Worker connection <span className="connected">READY</span></div>
+        <div className="sidebar-bottom"><span className="online-dot" /> Worker connection <span className="connected">CONFIGURED</span></div>
       </aside>
 
       <section className="main-area" id="top">
