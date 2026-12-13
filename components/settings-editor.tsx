@@ -1,7 +1,12 @@
 'use client'
 
 import { useState } from 'react'
-import { Bot, Check, CircleAlert, LoaderCircle, Plus, RefreshCw, Save, Send, ShieldCheck, Trash2, X } from 'lucide-react'
+import { Bot, Check, CircleAlert, LoaderCircle, MessageCircle, Plus, RefreshCw, Save, Send, ShieldCheck, Trash2, X } from 'lucide-react'
+import { Bubble, BubbleContent } from '@/components/ui/bubble'
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupText, InputGroupTextarea } from '@/components/ui/input-group'
+import { Marker, MarkerContent, MarkerIcon } from '@/components/ui/marker'
+import { Message, MessageAvatar, MessageContent } from '@/components/ui/message'
+import { MessageScroller, MessageScrollerButton, MessageScrollerContent, MessageScrollerItem, MessageScrollerProvider, MessageScrollerViewport } from '@/components/ui/message-scroller'
 import { AppSidebar } from '@/components/app-sidebar'
 import { SiteHeader } from '@/components/site-header'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
@@ -21,6 +26,14 @@ type PathPart = string | number
 type ConciergeProposal = {
   message: string
   changes: { path: PathPart[]; value: unknown }[]
+}
+
+type ChatMessage = {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  proposal?: ConciergeProposal
+  status?: 'drafted' | 'applied'
 }
 
 type Props = {
@@ -201,15 +214,17 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
   const [fieldType, setFieldType] = useState<'text' | 'number' | 'boolean'>('text')
   const [creating, setCreating] = useState(false)
   const [conciergeOpen, setConciergeOpen] = useState(false)
-  const [conciergeRequest, setConciergeRequest] = useState('')
+  const [conciergeInput, setConciergeInput] = useState('')
+  const [chatThreads, setChatThreads] = useState<Record<string, ChatMessage[]>>({})
   const [conciergeBusy, setConciergeBusy] = useState(false)
   const [conciergeApplying, setConciergeApplying] = useState(false)
   const [conciergeError, setConciergeError] = useState('')
-  const [proposal, setProposal] = useState<ConciergeProposal | null>(null)
 
   const activeRecord = records.find(record => record.id === activeId)
   const activeSettings = activeRecord ? drafts[activeRecord.id] ?? activeRecord.metadata.settings : undefined
+  const chatMessages = activeId ? chatThreads[activeId] ?? [] : []
   const changes = activeRecord && activeSettings ? diffValues(activeRecord.metadata.settings, activeSettings) : undefined
+
   const hasChanges = isObject(changes) && Object.keys(changes).length > 0
 
   function updateSetting(path: PathPart[], value: unknown) {
@@ -304,52 +319,76 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
 
   async function askConcierge(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!activeRecord || !activeSettings || !conciergeRequest.trim()) return
+    if (!activeRecord || !activeSettings || !conciergeInput.trim()) return
+
+    const groupId = activeRecord.id
+    const requestText = conciergeInput.trim()
+    const previousMessages = chatThreads[groupId] ?? []
+    const history = previousMessages.slice(-10).map(message => ({
+      role: message.role,
+      content: `${message.content}${message.proposal ? `\nProposed settings: ${JSON.stringify(message.proposal.changes)}` : ''}${message.status ? `\nUser action: ${message.status}` : ''}`.slice(0, 8000),
+    }))
+    const userMessage: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: requestText }
+    setChatThreads(current => ({ ...current, [groupId]: [...(current[groupId] ?? []), userMessage] }))
+    setConciergeInput('')
     setConciergeBusy(true)
     setConciergeError('')
-    setProposal(null)
+
     try {
       const response = await fetch('/api/concierge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ request: conciergeRequest, settings: activeSettings }),
+        body: JSON.stringify({ request: requestText, settings: activeSettings, history }),
       })
       const body = await response.json()
       if (!response.ok) throw new Error(body.error || `Concierge returned ${response.status}`)
-      setProposal(body as ConciergeProposal)
+      const assistantMessage: ChatMessage = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: typeof body.message === 'string' ? body.message : 'Here is what I suggest.',
+        proposal: body as ConciergeProposal,
+      }
+      setChatThreads(current => ({ ...current, [groupId]: [...(current[groupId] ?? []), assistantMessage] }))
     } catch (cause) {
-      setConciergeError(cause instanceof Error ? cause.message : 'Could not create a proposal.')
+      setConciergeError(cause instanceof Error ? cause.message : 'Could not create a response.')
     } finally {
       setConciergeBusy(false)
     }
   }
 
-  function makeProposedSettings() {
-    if (!activeSettings || !proposal) return undefined
+  function makeProposedSettings(proposal: ConciergeProposal, settings: Record<string, unknown>) {
     return proposal.changes.reduce<unknown>(
-      (settings, change) => updateAtPath(settings, change.path, change.value),
-      activeSettings,
+      (current, change) => updateAtPath(current, change.path, change.value),
+      settings,
     ) as Record<string, unknown>
   }
 
-  function addProposalToDraft() {
-    const proposedSettings = makeProposedSettings()
-    if (!activeRecord || !proposedSettings) return
-    setDrafts(current => ({ ...current, [activeRecord.id]: proposedSettings }))
+  function addProposalToDraft(groupId: string, messageId: string, proposal: ConciergeProposal) {
+    const record = records.find(item => item.id === groupId)
+    if (!record) return
+    const currentSettings = drafts[groupId] ?? record.metadata.settings
+    const proposedSettings = makeProposedSettings(proposal, currentSettings)
+    setDrafts(current => ({ ...current, [groupId]: proposedSettings }))
     setSaved(false)
     setError('')
-    setProposal(null)
-    setConciergeOpen(false)
+    setChatThreads(current => ({
+      ...current,
+      [groupId]: (current[groupId] ?? []).map(message => message.id === messageId ? { ...message, status: 'drafted' } : message),
+    }))
   }
 
-  async function approveProposal() {
-    if (!activeRecord || !activeSettings || !proposal) return
-    const proposedSettings = makeProposedSettings()
-    if (!proposedSettings) return
-    const patch = diffValues(activeRecord.metadata.settings, proposedSettings)
+  async function approveProposal(groupId: string, messageId: string, proposal: ConciergeProposal) {
+    const record = records.find(item => item.id === groupId)
+    if (!record) return
+    const savedSettings = makeProposedSettings(proposal, record.metadata.settings)
+    const currentDraft = drafts[groupId] ?? record.metadata.settings
+    const nextDraft = makeProposedSettings(proposal, currentDraft)
+    const patch = diffValues(record.metadata.settings, savedSettings)
     if (!isObject(patch) || !Object.keys(patch).length) {
-      setProposal(null)
-      setConciergeOpen(false)
+      setChatThreads(current => ({
+        ...current,
+        [groupId]: (current[groupId] ?? []).map(message => message.id === messageId ? { ...message, status: 'applied' } : message),
+      }))
       return
     }
 
@@ -361,17 +400,18 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           operation: 'update',
-          payload: { id: activeRecord.id, metadataUpdateMode: 'PATCH', metadata: { settings: patch } },
+          payload: { id: record.id, metadataUpdateMode: 'PATCH', metadata: { settings: patch } },
         }),
       })
       const responseBody = await response.text()
       if (!response.ok) throw new Error(responseBody || `Worker returned ${response.status}`)
-      activeRecord.metadata.settings = proposedSettings
-      setRecords(current => current.map(record => record.id === activeRecord.id ? { ...record, metadata: { ...record.metadata, settings: proposedSettings } } : record))
-      setDrafts(current => ({ ...current, [activeRecord.id]: proposedSettings }))
-      setSaved(true)
-      setProposal(null)
-      setConciergeOpen(false)
+      setRecords(current => current.map(item => item.id === groupId ? { ...item, metadata: { ...item.metadata, settings: savedSettings } } : item))
+      setDrafts(current => ({ ...current, [groupId]: nextDraft }))
+      setSaved(false)
+      setChatThreads(current => ({
+        ...current,
+        [groupId]: (current[groupId] ?? []).map(message => message.id === messageId ? { ...message, status: 'applied' } : message),
+      }))
     } catch (cause) {
       setConciergeError(cause instanceof Error ? cause.message : 'Could not apply the approved changes.')
     } finally {
@@ -407,9 +447,6 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
             <h1>Make it yours.</h1>
             <p>Adjust the words, colors, and behavior people see across Roasttid.</p>
             <div className="heading-actions">
-              <button className="concierge-trigger" type="button" onClick={() => { setConciergeOpen(true); setProposal(null); setConciergeError('') }}>
-                <Bot size={16} /> Ask the concierge
-              </button>
               <button className="quiet-button create-group-trigger" type="button" onClick={() => setShowGroupForm(value => !value)}>
                 {showGroupForm ? <X size={15} /> : <Plus size={15} />}{showGroupForm ? 'Close' : 'Add settings group'}
               </button>
@@ -463,42 +500,97 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
           )}
           <footer className="settings-footer"><span>SETTINGS SERVICE</span><span>Changes go directly to the Roasttid worker.</span></footer>
         </div>
-        {conciergeOpen && (
-          <div className="concierge-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setConciergeOpen(false) }}>
-            <section className="concierge-dialog" role="dialog" aria-modal="true" aria-labelledby="concierge-title">
-              <div className="concierge-header">
+        <div className="concierge-widget">
+          {conciergeOpen && (
+            <section className="concierge-panel" id="concierge-panel" aria-label="Roasttid concierge chat">
+              <header className="concierge-header">
                 <div className="concierge-heading-icon"><Bot size={19} /></div>
-                <div><p className="concierge-kicker">ROASTTID ASSISTANT</p><h2 id="concierge-title">What should I change?</h2></div>
-                <button className="icon-close" type="button" aria-label="Close concierge" onClick={() => setConciergeOpen(false)}><X size={16} /></button>
-              </div>
-              <p className="concierge-context">I can suggest edits to <strong>{activeRecord?.metadata.name ?? 'the selected settings group'}</strong>. Nothing is saved until you approve it.</p>
-              <form className="concierge-form" onSubmit={askConcierge}>
-                <label htmlFor="concierge-request">Describe what you want in plain language</label>
-                <textarea id="concierge-request" value={conciergeRequest} onChange={event => setConciergeRequest(event.target.value)} maxLength={2000} rows={4} placeholder="For example: make the battle message friendlier and shorten the rotation time." required />
-                <div className="concierge-form-footer"><span>{conciergeRequest.length}/2000</span><button className="save-button" type="submit" disabled={conciergeBusy || !activeSettings}>{conciergeBusy ? <LoaderCircle className="save-spinner" size={15} /> : <Send size={15} />}{conciergeBusy ? 'Thinking…' : 'Draft changes'}</button></div>
-              </form>
-              {conciergeError && <div className="concierge-error" role="alert"><CircleAlert size={15} />{conciergeError}</div>}
-              {proposal && (
-                <section className="proposal-panel" aria-live="polite">
-                  <div className="proposal-title"><ShieldCheck size={17} /><strong>Review before applying</strong></div>
-                  <p>{proposal.message}</p>
-                  {proposal.changes.length ? (
-                    <div className="proposal-changes">
-                      {proposal.changes.map((change, index) => (
-                        <div className="proposal-change" key={`${change.path.map(String).join('.')}-${index}`}>
-                          <span>{change.path.map(String).join(' › ')}</span>
-                          <code>{JSON.stringify(change.value)}</code>
-                        </div>
+                <div className="concierge-title-copy"><p className="concierge-kicker">ROASTTID CONCIERGE</p><h2>Chat with your settings</h2><span>Currently editing {activeRecord?.metadata.name ?? 'settings'}</span></div>
+                <button className="concierge-header-action" type="button" aria-label="Start a new conversation" title="Start a new conversation" disabled={!activeId || conciergeBusy} onClick={() => { if (activeId) setChatThreads(current => ({ ...current, [activeId]: [] })); setConciergeError('') }}><RefreshCw size={15} /></button>
+                <button className="concierge-header-action" type="button" aria-label="Close concierge chat" title="Close chat" onClick={() => setConciergeOpen(false)}><X size={17} /></button>
+              </header>
+              <MessageScrollerProvider autoScroll defaultScrollPosition="last-anchor">
+                <MessageScroller className="concierge-thread">
+                  <MessageScrollerViewport className="concierge-viewport">
+                    <MessageScrollerContent className="concierge-thread-content" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions text">
+                      {chatMessages.length === 0 ? (
+                        <MessageScrollerItem messageId="concierge-welcome" className="concierge-message-item">
+                          <Message>
+                            <MessageAvatar className="concierge-avatar"><Bot size={15} /></MessageAvatar>
+                            <MessageContent>
+                              <Bubble variant="muted">
+                                <BubbleContent>Hi, I can help tune {activeRecord?.metadata.name ?? 'your settings'}. Tell me what you want to change, or ask a question first.</BubbleContent>
+                              </Bubble>
+                            </MessageContent>
+                          </Message>
+                        </MessageScrollerItem>
+                      ) : chatMessages.map(message => (
+                        <MessageScrollerItem key={message.id} messageId={message.id} scrollAnchor={message.role === 'user'} className="concierge-message-item">
+                          <div className={`concierge-message concierge-message-${message.role}`}>
+                            <Message align={message.role === 'user' ? 'end' : 'start'} className="concierge-message-row">
+                              <MessageContent className="concierge-message-content">
+                                <Bubble align={message.role === 'user' ? 'end' : 'start'} variant={message.role === 'user' ? 'default' : 'muted'}>
+                                  <BubbleContent>{message.content}</BubbleContent>
+                                </Bubble>
+                              </MessageContent>
+                            </Message>
+                            {message.proposal && message.proposal.changes.length > 0 && (
+                              <section className="proposal-panel" aria-label="Suggested setting changes">
+                                <div className="proposal-title"><ShieldCheck size={16} /><strong>Suggested changes</strong></div>
+                                <div className="proposal-changes">
+                                  {message.proposal.changes.map((change, index) => (
+                                    <div className="proposal-change" key={`${change.path.map(String).join('.')}-${index}`}>
+                                      <span>{change.path.map(String).join(' › ')}</span>
+                                      <code>{JSON.stringify(change.value)}</code>
+                                    </div>
+                                  ))}
+                                </div>
+                                {message.status ? (
+                                  <p className="proposal-status" role="status">{message.status === 'applied' ? 'Applied to Roasttid.' : 'Added to unsaved changes. Save the settings when you are ready.'}</p>
+                                ) : (
+                                  <div className="proposal-actions">
+                                    <button type="button" className="quiet-button" onClick={() => addProposalToDraft(activeRecord?.id ?? '', message.id, message.proposal!)}>Add to draft</button>
+                                    <button type="button" className="save-button" disabled={conciergeApplying} onClick={() => activeRecord && approveProposal(activeRecord.id, message.id, message.proposal!)}>{conciergeApplying ? <LoaderCircle className="save-spinner" size={15} /> : <Check size={15} />}{conciergeApplying ? 'Applying…' : 'Apply change'}</button>
+                                  </div>
+                                )}
+                              </section>
+                            )}
+                          </div>
+                        </MessageScrollerItem>
                       ))}
-                    </div>
-                  ) : <p className="proposal-empty">No setting edits were suggested. Try a more specific request.</p>}
-                  {proposal.changes.length > 0 && <div className="proposal-actions"><button type="button" className="quiet-button" onClick={addProposalToDraft}>Keep as draft</button><button type="button" className="save-button" disabled={conciergeApplying} onClick={approveProposal}>{conciergeApplying ? <LoaderCircle className="save-spinner" size={15} /> : <Check size={15} />}{conciergeApplying ? 'Applying…' : 'Approve & apply'}</button></div>}
-                </section>
-              )}
-              <div className="concierge-note">AI suggestions are limited to settings in this group. Review every value before applying.</div>
+                      {conciergeBusy && (
+                        <MessageScrollerItem messageId="concierge-thinking" className="concierge-message-item">
+                          <Marker role="status" className="concierge-thinking">
+                            <MarkerIcon><LoaderCircle className="save-spinner" size={14} /></MarkerIcon>
+                            <MarkerContent>Concierge is thinking…</MarkerContent>
+                          </Marker>
+                        </MessageScrollerItem>
+                      )}
+                    </MessageScrollerContent>
+                  </MessageScrollerViewport>
+                  <MessageScrollerButton />
+                </MessageScroller>
+              </MessageScrollerProvider>
+              {conciergeError && <div className="concierge-error" role="alert"><CircleAlert size={15} />{conciergeError}</div>}
+              <form className="concierge-compose" onSubmit={askConcierge}>
+                <label className="sr-only" htmlFor="concierge-message">Message the concierge</label>
+                <InputGroup className="concierge-input-group">
+                  <InputGroupTextarea id="concierge-message" className="concierge-input" value={conciergeInput} onChange={event => setConciergeInput(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { if (event.nativeEvent.isComposing || event.keyCode === 229) return; event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} maxLength={2000} rows={2} placeholder="Ask for a change or a clarification…" disabled={!activeSettings || conciergeBusy} required />
+                  <InputGroupAddon align="block-end" className="concierge-compose-footer">
+                    <InputGroupText className="concierge-compose-hint">Shift + Enter for a new line</InputGroupText>
+                    <InputGroupButton className="concierge-send" type="submit" variant="default" size="icon-sm" aria-label="Send message" title="Send message" disabled={!activeSettings || conciergeBusy || conciergeInput.trim().length < 3}>
+                      {conciergeBusy ? <LoaderCircle className="save-spinner" data-icon="inline-end" /> : <Send data-icon="inline-end" />}
+                    </InputGroupButton>
+                  </InputGroupAddon>
+                </InputGroup>
+              </form>
+              <p className="concierge-note">Review suggested changes before they reach Roasttid.</p>
             </section>
-          </div>
-        )}
+          )}
+          <button className="concierge-launcher" type="button" aria-label={conciergeOpen ? 'Close concierge chat' : 'Open concierge chat'} aria-expanded={conciergeOpen} aria-controls="concierge-panel" title={conciergeOpen ? 'Close concierge' : 'Chat with the concierge'} onClick={() => setConciergeOpen(value => !value)}>
+            {conciergeOpen ? <X size={22} /> : <MessageCircle size={23} />}
+          </button>
+        </div>
       </SidebarInset>
     </SidebarProvider>
   )
