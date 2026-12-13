@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { Check, CircleAlert, LoaderCircle, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
+import { Check, CircleAlert, LoaderCircle, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
 import { AppSidebar } from '@/components/app-sidebar'
 import { SiteHeader } from '@/components/site-header'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
@@ -179,13 +179,23 @@ function SettingField({
   )
 }
 
-export function SettingsEditor({ records, loadError }: Props) {
-  const [activeId, setActiveId] = useState(records[0]?.id ?? '')
-  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>(() => Object.fromEntries(records.map(record => [record.id, record.metadata.settings ?? {}])))
+export function SettingsEditor({ records: initialRecords, loadError }: Props) {
+  const [records, setRecords] = useState(initialRecords)
+  const [activeId, setActiveId] = useState(initialRecords[0]?.id ?? '')
+  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>(() => Object.fromEntries(initialRecords.map(record => [record.id, record.metadata.settings ?? {}])))
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState('')
   const [search, setSearch] = useState('')
+  const [showGroupForm, setShowGroupForm] = useState(false)
+  const [showFieldForm, setShowFieldForm] = useState(false)
+  const [groupName, setGroupName] = useState('')
+  const [groupId, setGroupId] = useState('')
+  const [groupCategory, setGroupCategory] = useState('interface')
+  const [groupDescription, setGroupDescription] = useState('')
+  const [fieldName, setFieldName] = useState('')
+  const [fieldType, setFieldType] = useState<'text' | 'number' | 'boolean'>('text')
+  const [creating, setCreating] = useState(false)
 
   const activeRecord = records.find(record => record.id === activeId)
   const activeSettings = activeRecord ? drafts[activeRecord.id] ?? activeRecord.metadata.settings : undefined
@@ -197,6 +207,60 @@ export function SettingsEditor({ records, loadError }: Props) {
     setDrafts(current => ({ ...current, [activeRecord.id]: updateAtPath(activeSettings, path, value) as Record<string, unknown> }))
     setSaved(false)
     setError('')
+  }
+
+  async function createGroup(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const name = groupName.trim()
+    const id = (groupId.trim() || name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+    const category = groupCategory.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')
+    if (!name || !id || !category || records.some(record => record.id === id)) {
+      setError('Choose a name and a unique group ID.')
+      return
+    }
+
+    setCreating(true)
+    setError('')
+    try {
+      const record: SettingRecord = {
+        id,
+        data: groupDescription.trim() || `${name} settings`,
+        metadata: { name, group: category, schemaVersion: 2, settings: {} },
+      }
+      const response = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: 'upsert-data', payload: record }),
+      })
+      const responseBody = await response.text()
+      if (!response.ok) throw new Error(responseBody || `Worker returned ${response.status}`)
+      setRecords(current => [...current, record])
+      setDrafts(current => ({ ...current, [id]: {} }))
+      setActiveId(id)
+      setGroupName('')
+      setGroupId('')
+      setGroupDescription('')
+      setShowGroupForm(false)
+      setSaved(true)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not create this group.')
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  function addField(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!activeRecord || !activeSettings) return
+    const name = fieldName.trim()
+    if (!name || Object.prototype.hasOwnProperty.call(activeSettings, name)) {
+      setError('Enter a setting name that is not already in this group.')
+      return
+    }
+    const value: unknown = fieldType === 'boolean' ? false : fieldType === 'number' ? 0 : ''
+    updateSetting([name], value)
+    setFieldName('')
+    setShowFieldForm(false)
   }
 
   async function saveSettings() {
@@ -255,7 +319,24 @@ export function SettingsEditor({ records, loadError }: Props) {
             <div className="heading-eyebrow">CONFIGURATION</div>
             <h1>Make it yours.</h1>
             <p>Adjust the words, colors, and behavior people see across Roasttid.</p>
+            <button className="quiet-button create-group-trigger" type="button" onClick={() => setShowGroupForm(value => !value)}>
+              {showGroupForm ? <X size={15} /> : <Plus size={15} />}{showGroupForm ? 'Close' : 'Add settings group'}
+            </button>
           </div>
+
+          {showGroupForm && (
+            <form className="builder-panel" onSubmit={createGroup}>
+              <div className="builder-panel-heading"><div><strong>Create a settings group</strong><p>It will appear in the menu as soon as it is saved.</p></div><button className="icon-close" type="button" aria-label="Close create settings group" onClick={() => setShowGroupForm(false)}><X size={16} /></button></div>
+              <div className="builder-form-grid">
+                <label>Group name<input required value={groupName} onChange={event => setGroupName(event.target.value)} placeholder="Notifications" /></label>
+                <label>Menu section<input required value={groupCategory} onChange={event => setGroupCategory(event.target.value)} placeholder="Interface" /></label>
+                <label>Unique ID<input value={groupId} onChange={event => setGroupId(event.target.value)} placeholder={groupName ? groupName.toLowerCase().replace(/[^a-z0-9]+/g, '-') : 'notifications'} /></label>
+                <label>Description<input value={groupDescription} onChange={event => setGroupDescription(event.target.value)} placeholder="Notification behavior and copy" /></label>
+              </div>
+              {error && <p className="builder-error" role="alert">{error}</p>}
+              <button className="save-button" type="submit" disabled={creating}>{creating ? <LoaderCircle className="save-spinner" size={16} /> : <Plus size={16} />}{creating ? 'Creating…' : 'Create group'}</button>
+            </form>
+          )}
 
           {loadError ? (
             <div className="load-error" role="alert"><CircleAlert size={18} /><div><strong>Couldn&apos;t load settings</strong><p>{loadError}</p><button type="button" className="quiet-button" onClick={() => window.location.reload()}><RefreshCw size={14} /> Try again</button></div></div>
@@ -268,7 +349,14 @@ export function SettingsEditor({ records, loadError }: Props) {
                 <span className="group-id">{activeRecord.id}</span>
               </div>
               <section className="settings-card" aria-label={`${activeRecord.metadata.name ?? activeRecord.id} settings`}>
-                <div className="card-topline"><div><strong>Settings</strong><p>Changes are applied to this group only.</p></div><span className="field-count">{Object.keys(activeSettings).length} fields</span></div>
+                <div className="card-topline"><div><strong>Settings</strong><p>Changes are applied to this group only.</p></div><div className="card-topline-actions"><span className="field-count">{Object.keys(activeSettings).length} fields</span><button type="button" className="quiet-button" onClick={() => setShowFieldForm(value => !value)}><Plus size={14} /> Add setting</button></div></div>
+                {showFieldForm && (
+                  <form className="field-builder" onSubmit={addField}>
+                    <label>Setting name<input required value={fieldName} onChange={event => setFieldName(event.target.value)} placeholder="showAnnouncement" /></label>
+                    <label>Value type<select value={fieldType} onChange={event => setFieldType(event.target.value as 'text' | 'number' | 'boolean')}><option value="text">Text</option><option value="number">Number</option><option value="boolean">On / off</option></select></label>
+                    <button className="save-button" type="submit"><Plus size={15} /> Add to group</button>
+                  </form>
+                )}
                 <div className="settings-fields">
                   {Object.entries(activeSettings).map(([key, value]) => <SettingField key={`${activeRecord.id}-${key}`} name={key} value={value} path={[key]} onChange={updateSetting} />)}
                 </div>
