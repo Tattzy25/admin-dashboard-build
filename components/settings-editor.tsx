@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { Check, CircleAlert, LoaderCircle, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { Bot, Check, CircleAlert, LoaderCircle, Plus, RefreshCw, Save, Send, ShieldCheck, Trash2, X } from 'lucide-react'
 import { AppSidebar } from '@/components/app-sidebar'
 import { SiteHeader } from '@/components/site-header'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
@@ -18,6 +18,10 @@ export type SettingRecord = {
 }
 
 type PathPart = string | number
+type ConciergeProposal = {
+  message: string
+  changes: { path: PathPart[]; value: unknown }[]
+}
 
 type Props = {
   records: SettingRecord[]
@@ -196,6 +200,12 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
   const [fieldName, setFieldName] = useState('')
   const [fieldType, setFieldType] = useState<'text' | 'number' | 'boolean'>('text')
   const [creating, setCreating] = useState(false)
+  const [conciergeOpen, setConciergeOpen] = useState(false)
+  const [conciergeRequest, setConciergeRequest] = useState('')
+  const [conciergeBusy, setConciergeBusy] = useState(false)
+  const [conciergeApplying, setConciergeApplying] = useState(false)
+  const [conciergeError, setConciergeError] = useState('')
+  const [proposal, setProposal] = useState<ConciergeProposal | null>(null)
 
   const activeRecord = records.find(record => record.id === activeId)
   const activeSettings = activeRecord ? drafts[activeRecord.id] ?? activeRecord.metadata.settings : undefined
@@ -292,6 +302,83 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
     }
   }
 
+  async function askConcierge(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!activeRecord || !activeSettings || !conciergeRequest.trim()) return
+    setConciergeBusy(true)
+    setConciergeError('')
+    setProposal(null)
+    try {
+      const response = await fetch('/api/concierge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request: conciergeRequest, settings: activeSettings }),
+      })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.error || `Concierge returned ${response.status}`)
+      setProposal(body as ConciergeProposal)
+    } catch (cause) {
+      setConciergeError(cause instanceof Error ? cause.message : 'Could not create a proposal.')
+    } finally {
+      setConciergeBusy(false)
+    }
+  }
+
+  function makeProposedSettings() {
+    if (!activeSettings || !proposal) return undefined
+    return proposal.changes.reduce<unknown>(
+      (settings, change) => updateAtPath(settings, change.path, change.value),
+      activeSettings,
+    ) as Record<string, unknown>
+  }
+
+  function addProposalToDraft() {
+    const proposedSettings = makeProposedSettings()
+    if (!activeRecord || !proposedSettings) return
+    setDrafts(current => ({ ...current, [activeRecord.id]: proposedSettings }))
+    setSaved(false)
+    setError('')
+    setProposal(null)
+    setConciergeOpen(false)
+  }
+
+  async function approveProposal() {
+    if (!activeRecord || !activeSettings || !proposal) return
+    const proposedSettings = makeProposedSettings()
+    if (!proposedSettings) return
+    const patch = diffValues(activeRecord.metadata.settings, proposedSettings)
+    if (!isObject(patch) || !Object.keys(patch).length) {
+      setProposal(null)
+      setConciergeOpen(false)
+      return
+    }
+
+    setConciergeApplying(true)
+    setConciergeError('')
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'update',
+          payload: { id: activeRecord.id, metadataUpdateMode: 'PATCH', metadata: { settings: patch } },
+        }),
+      })
+      const responseBody = await response.text()
+      if (!response.ok) throw new Error(responseBody || `Worker returned ${response.status}`)
+      activeRecord.metadata.settings = proposedSettings
+      setRecords(current => current.map(record => record.id === activeRecord.id ? { ...record, metadata: { ...record.metadata, settings: proposedSettings } } : record))
+      setDrafts(current => ({ ...current, [activeRecord.id]: proposedSettings }))
+      setSaved(true)
+      setProposal(null)
+      setConciergeOpen(false)
+    } catch (cause) {
+      setConciergeError(cause instanceof Error ? cause.message : 'Could not apply the approved changes.')
+    } finally {
+      setConciergeApplying(false)
+    }
+  }
+
   return (
     <SidebarProvider
       style={
@@ -319,9 +406,14 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
             <div className="heading-eyebrow">CONFIGURATION</div>
             <h1>Make it yours.</h1>
             <p>Adjust the words, colors, and behavior people see across Roasttid.</p>
-            <button className="quiet-button create-group-trigger" type="button" onClick={() => setShowGroupForm(value => !value)}>
-              {showGroupForm ? <X size={15} /> : <Plus size={15} />}{showGroupForm ? 'Close' : 'Add settings group'}
-            </button>
+            <div className="heading-actions">
+              <button className="concierge-trigger" type="button" onClick={() => { setConciergeOpen(true); setProposal(null); setConciergeError('') }}>
+                <Bot size={16} /> Ask the concierge
+              </button>
+              <button className="quiet-button create-group-trigger" type="button" onClick={() => setShowGroupForm(value => !value)}>
+                {showGroupForm ? <X size={15} /> : <Plus size={15} />}{showGroupForm ? 'Close' : 'Add settings group'}
+              </button>
+            </div>
           </div>
 
           {showGroupForm && (
@@ -371,6 +463,42 @@ export function SettingsEditor({ records: initialRecords, loadError }: Props) {
           )}
           <footer className="settings-footer"><span>SETTINGS SERVICE</span><span>Changes go directly to the Roasttid worker.</span></footer>
         </div>
+        {conciergeOpen && (
+          <div className="concierge-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setConciergeOpen(false) }}>
+            <section className="concierge-dialog" role="dialog" aria-modal="true" aria-labelledby="concierge-title">
+              <div className="concierge-header">
+                <div className="concierge-heading-icon"><Bot size={19} /></div>
+                <div><p className="concierge-kicker">ROASTTID ASSISTANT</p><h2 id="concierge-title">What should I change?</h2></div>
+                <button className="icon-close" type="button" aria-label="Close concierge" onClick={() => setConciergeOpen(false)}><X size={16} /></button>
+              </div>
+              <p className="concierge-context">I can suggest edits to <strong>{activeRecord?.metadata.name ?? 'the selected settings group'}</strong>. Nothing is saved until you approve it.</p>
+              <form className="concierge-form" onSubmit={askConcierge}>
+                <label htmlFor="concierge-request">Describe what you want in plain language</label>
+                <textarea id="concierge-request" value={conciergeRequest} onChange={event => setConciergeRequest(event.target.value)} maxLength={2000} rows={4} placeholder="For example: make the battle message friendlier and shorten the rotation time." required />
+                <div className="concierge-form-footer"><span>{conciergeRequest.length}/2000</span><button className="save-button" type="submit" disabled={conciergeBusy || !activeSettings}>{conciergeBusy ? <LoaderCircle className="save-spinner" size={15} /> : <Send size={15} />}{conciergeBusy ? 'Thinking…' : 'Draft changes'}</button></div>
+              </form>
+              {conciergeError && <div className="concierge-error" role="alert"><CircleAlert size={15} />{conciergeError}</div>}
+              {proposal && (
+                <section className="proposal-panel" aria-live="polite">
+                  <div className="proposal-title"><ShieldCheck size={17} /><strong>Review before applying</strong></div>
+                  <p>{proposal.message}</p>
+                  {proposal.changes.length ? (
+                    <div className="proposal-changes">
+                      {proposal.changes.map((change, index) => (
+                        <div className="proposal-change" key={`${change.path.map(String).join('.')}-${index}`}>
+                          <span>{change.path.map(String).join(' › ')}</span>
+                          <code>{JSON.stringify(change.value)}</code>
+                        </div>
+                      ))}
+                    </div>
+                  ) : <p className="proposal-empty">No setting edits were suggested. Try a more specific request.</p>}
+                  {proposal.changes.length > 0 && <div className="proposal-actions"><button type="button" className="quiet-button" onClick={addProposalToDraft}>Keep as draft</button><button type="button" className="save-button" disabled={conciergeApplying} onClick={approveProposal}>{conciergeApplying ? <LoaderCircle className="save-spinner" size={15} /> : <Check size={15} />}{conciergeApplying ? 'Applying…' : 'Approve & apply'}</button></div>}
+                </section>
+              )}
+              <div className="concierge-note">AI suggestions are limited to settings in this group. Review every value before applying.</div>
+            </section>
+          </div>
+        )}
       </SidebarInset>
     </SidebarProvider>
   )
